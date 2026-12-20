@@ -1,0 +1,32 @@
+[project]
+name = "tfguard"
+version = "1.0.0"
+description = "Offline static checks for the Terraform data platform (HCL parsing + policy rules)"
+requires-python = ">=3.10"
+dependencies = ["python-hcl2>=8.0,<9", "pyyaml>=6.0,<7"]
+
+[project.scripts]
+tfguard = "tfguard.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["tfguard", "helpers"]

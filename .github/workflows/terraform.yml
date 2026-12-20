@@ -1,0 +1,294 @@
+# Terraform GitOps pipeline.
+#
+#   pull_request ->  static (fmt, validate, test, tflint, checkov, conftest verify)
+#                ->  plan (dev + prod, OIDC read-only role) -> conftest on plan
+#                    -> plan posted/updated as a PR comment
+#   push to main ->  static -> apply dev (environment "dev")
+#                           -> apply prod (environment "prod": required reviewers)
+#
+# Required repo/environment configuration (placeholders, set in GitHub settings):
+#   vars.AWS_PLAN_ROLE_ARN_DEV / _PROD : arn:aws:iam::<account-id>:role/data-platform/fernwood-<env>-github-plan
+#   environment "dev"/"prod" var AWS_APPLY_ROLE_ARN : ...fernwood-<env>-github-apply
+#   environment "prod" protection rule: required reviewers + main branch only
+name: terraform
+
+on:
+  pull_request:
+    paths:
+      - "terraform/**"
+      - "policy/**"
+      - "glue/**"
+      - "dags/**"
+      - ".github/workflows/terraform.yml"
+  push:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - "glue/**"
+      - "dags/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TF_VERSION: "1.9.8"
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+  AWS_REGION: eu-west-1
+  CONFTEST_VERSION: "0.55.0"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  static:
+    name: fmt / validate / test / lint / scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff terraform
+
+      - name: terraform validate (every module, env and bootstrap)
+        run: |
+          set -euo pipefail
+          for d in terraform/modules/* terraform/environments/* terraform/bootstrap; do
+            echo "::group::validate $d"
+            terraform -chdir="$d" init -backend=false -input=false
+            terraform -chdir="$d" validate
+            echo "::endgroup::"
+          done
+
+      - name: terraform test (mock providers, no AWS calls)
+        run: |
+          set -euo pipefail
+          for t in terraform/modules/*/tests; do
+            d="$(dirname "$t")"
+            echo "::group::test $d"
+            terraform -chdir="$d" test
+            echo "::endgroup::"
+          done
+
+      - uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: v0.53.0
+
+      - name: tflint
+        run: |
+          tflint --init --config="$GITHUB_WORKSPACE/.tflint.hcl"
+          tflint --recursive --config="$GITHUB_WORKSPACE/.tflint.hcl"
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # avoids rate limits when downloading plugins
+
+      - name: checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          config_file: .checkov.yaml
+
+      - name: Install conftest
+        run: |
+          curl -sSLo conftest.tgz "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"
+          tar -xzf conftest.tgz conftest && sudo mv conftest /usr/local/bin/
+
+      - name: conftest verify (policy unit tests)
+        run: conftest verify --policy policy/opa
+
+  # ---------------------------------------------------------------------------
+  plan:
+    name: plan (${{ matrix.environment }})
+    if: github.event_name == 'pull_request'
+    needs: static
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write       # OIDC token for AWS
+      pull-requests: write  # PR comment
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - environment: dev
+            role_var: AWS_PLAN_ROLE_ARN_DEV
+          - environment: prod
+            role_var: AWS_PLAN_ROLE_ARN_PROD
+    defaults:
+      run:
+        working-directory: terraform/environments/${{ matrix.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials (OIDC, read-only plan role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars[matrix.role_var] }}
+          role-session-name: gha-plan-${{ matrix.environment }}-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: terraform init
+        run: terraform init -backend-config=backend.hcl -input=false
+
+      - name: terraform plan
+        id: plan
+        run: |
+          set -o pipefail
+          terraform plan -var-file=${{ matrix.environment }}.tfvars -lock-timeout=5m \
+            -no-color -out=tfplan | tee plan.txt
+          terraform show -json tfplan > plan.json
+
+      - name: Install conftest
+        run: |
+          curl -sSLo /tmp/conftest.tgz "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"
+          tar -xzf /tmp/conftest.tgz -C /tmp conftest && sudo mv /tmp/conftest /usr/local/bin/
+
+      - name: Policy check on the plan (conftest)
+        id: policy
+        run: conftest test plan.json --policy "$GITHUB_WORKSPACE/policy/opa" --no-color | tee policy.txt
+
+      - name: Post plan as PR comment
+        if: always() && steps.plan.outcome != 'skipped'
+        uses: actions/github-script@v7
+        env:
+          ENVIRONMENT: ${{ matrix.environment }}
+          PLAN_DIR: terraform/environments/${{ matrix.environment }}
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          POLICY_OUTCOME: ${{ steps.policy.outcome }}
+        with:
+          script: |
+            const fs = require('fs');
+            const read = (f) => fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '(not produced)';
+            const env = process.env.ENVIRONMENT;
+            const marker = `<!-- terraform-plan:${env} -->`;
+            const max = 60000; // GitHub comment limit is 65,536 characters
+            let plan = read(`${process.env.PLAN_DIR}/plan.txt`);
+            if (plan.length > max) plan = '... (truncated, see job log) ...\n' + plan.slice(-max);
+            const summary = (plan.match(/Plan: .*|No changes\..*/) || ['(no summary)'])[0];
+            const body = [
+              marker,
+              `### Terraform plan: \`${env}\``,
+              `Plan: **${process.env.PLAN_OUTCOME}** | Policy: **${process.env.POLICY_OUTCOME}**`,
+              `> ${summary}`,
+              '<details><summary>Show plan</summary>',
+              '',
+              '```hcl',
+              plan,
+              '```',
+              '</details>',
+              '',
+              '<details><summary>Policy results</summary>',
+              '',
+              '```',
+              read(`${process.env.PLAN_DIR}/policy.txt`),
+              '```',
+              '</details>',
+              `_Commit ${context.sha.substring(0, 7)}, run ${context.runId}_`,
+            ].join('\n');
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number, per_page: 100,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                comment_id: existing.id, body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: context.issue.number, body,
+              });
+            }
+
+  # ---------------------------------------------------------------------------
+  apply-dev:
+    name: apply (dev)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: static
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: dev
+    concurrency:
+      group: terraform-apply-dev
+      cancel-in-progress: false # never kill a running apply
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: terraform/environments/dev
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials (OIDC, apply role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          role-session-name: gha-apply-dev-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: terraform init
+        run: terraform init -backend-config=backend.hcl -input=false
+
+      - name: terraform plan (fresh, from the merged commit)
+        run: terraform plan -var-file=dev.tfvars -lock-timeout=5m -out=tfplan
+
+      - name: terraform apply (the saved plan, nothing else)
+        run: terraform apply -input=false -lock-timeout=5m tfplan
+
+  # ---------------------------------------------------------------------------
+  apply-prod:
+    name: apply (prod)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: apply-dev # promotion: prod only after dev applied cleanly
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: prod # protection rules pause the job until a reviewer approves
+    concurrency:
+      group: terraform-apply-prod
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: terraform/environments/prod
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials (OIDC, apply role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          role-session-name: gha-apply-prod-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: terraform init
+        run: terraform init -backend-config=backend.hcl -input=false
+
+      - name: terraform plan
+        run: terraform plan -var-file=prod.tfvars -lock-timeout=5m -out=tfplan
+
+      - name: terraform apply
+        run: terraform apply -input=false -lock-timeout=5m tfplan

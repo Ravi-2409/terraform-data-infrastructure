@@ -1,0 +1,27 @@
+# Checkov configuration (static analysis of the HCL source).
+#   checkov --config-file .checkov.yaml
+# Every skip has a reason. A skip without a reason is a finding you are hiding.
+directory:
+  - terraform
+framework:
+  - terraform
+compact: true
+quiet: true
+download-external-modules: false
+output:
+  - cli
+soft-fail: false
+skip-check:
+  # S3 server access logging: log target buckets only support SSE-S3, which
+  # conflicts with our SSE-KMS-everywhere rule. CloudTrail S3 data events are
+  # the audit trail instead (configured at the organization level).
+  - CKV_AWS_18
+  # Cross-region replication: out of scope for this reference platform;
+  # see docs/08 (DR section) for how to add it.
+  - CKV_AWS_144
+  # S3 event notifications are not required for these buckets.
+  - CKV2_AWS_62
+  # Log groups: retention is a per-environment variable (30 d dev, 365 d prod).
+  - CKV_AWS_338
+  # SNS email subscriptions are intentional (alert routing).
+  - CKV2_AWS_64

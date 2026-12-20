@@ -1,0 +1,3 @@
+# Runtime dependencies of the tfguard checker (no Terraform CLI needed).
+python-hcl2>=8.0,<9
+pyyaml>=6.0,<7

@@ -1,0 +1,41 @@
+# Toolbox: run every IaC tool in a pinned container instead of installing it.
+#   docker compose run --rm terraform -chdir=terraform/environments/dev init -backend=false
+#   docker compose run --rm tflint --recursive
+#   docker compose run --rm checkov
+#   docker compose run --rm conftest verify --policy policy/opa
+# Nothing here talks to AWS unless you pass credentials (see .env.example).
+services:
+  terraform:
+    image: hashicorp/terraform:1.9.8
+    working_dir: /workspace
+    volumes:
+      - ./:/workspace
+      - tf-plugin-cache:/root/.terraform.d/plugin-cache
+    environment:
+      TF_PLUGIN_CACHE_DIR: /root/.terraform.d/plugin-cache
+      TF_IN_AUTOMATION: "1"
+      AWS_PROFILE: ${AWS_PROFILE:-}
+      AWS_REGION: ${AWS_REGION:-eu-west-1}
+
+  tflint:
+    image: ghcr.io/terraform-linters/tflint:v0.53.0
+    working_dir: /workspace
+    entrypoint: ["/bin/sh", "-c", "tflint --init --config=/workspace/.tflint.hcl && tflint --config=/workspace/.tflint.hcl \"$$@\"", "--"]
+    volumes:
+      - ./:/workspace
+
+  checkov:
+    image: python:3.12-slim
+    working_dir: /workspace
+    command: ["sh", "-c", "pip install -q 'checkov>=3.2,<4' && checkov --config-file .checkov.yaml"]
+    volumes:
+      - ./:/workspace
+
+  conftest:
+    image: openpolicyagent/conftest:v0.55.0
+    working_dir: /workspace
+    volumes:
+      - ./:/workspace
+
+volumes:
+  tf-plugin-cache:

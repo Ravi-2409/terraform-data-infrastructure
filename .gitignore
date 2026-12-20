@@ -1,0 +1,43 @@
+# ---- Terraform ----
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfstate.d/
+crash.log
+crash.*.log
+*.tfplan
+tfplan
+tfplan.*
+plan.json
+plan.txt
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+# Secret variable files must never be committed (the *.tfvars here are non-secret).
+*.secret.tfvars
+*.auto.tfvars
+# NOTE: .terraform.lock.hcl IS committed on purpose (provider checksums).
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# ---- Generated ----
+build/sample-plans/
+reports/
+
+# ---- Env / IDE / OS ----
+.env
+.idea/
+.vscode/
+.DS_Store
