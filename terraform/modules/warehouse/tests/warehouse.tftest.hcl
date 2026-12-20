@@ -24,6 +24,20 @@ mock_provider "aws" {
       json = "{\"Version\":\"2012-10-17\",\"Statement\":[]}"
     }
   }
+
+  # The mock provider fills computed attributes with random strings, but the
+  # Redshift namespace and usage limit validate these inputs as real ARNs.
+  mock_resource "aws_iam_role" {
+    defaults = {
+      arn = "arn:aws:iam::123456789012:role/unit-test-redshift"
+    }
+  }
+
+  mock_resource "aws_redshiftserverless_workgroup" {
+    defaults = {
+      arn = "arn:aws:redshift-serverless:eu-west-1:123456789012:workgroup/11111111-2222-3333-4444-555555555555"
+    }
+  }
 }
 
 variables {
