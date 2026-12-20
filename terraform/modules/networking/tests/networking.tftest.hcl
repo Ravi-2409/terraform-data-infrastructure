@@ -12,6 +12,20 @@ mock_provider "aws" {
       json = "{\"Version\":\"2012-10-17\",\"Statement\":[]}"
     }
   }
+
+  # The mock provider fills computed attributes with random strings, but
+  # aws_flow_log validates log_destination and iam_role_arn as real ARNs.
+  mock_resource "aws_cloudwatch_log_group" {
+    defaults = {
+      arn = "arn:aws:logs:eu-west-1:123456789012:log-group:/aws/vpc/unit-test-flow-logs"
+    }
+  }
+
+  mock_resource "aws_iam_role" {
+    defaults = {
+      arn = "arn:aws:iam::123456789012:role/unit-test-vpc-flow-logs"
+    }
+  }
 }
 
 variables {
