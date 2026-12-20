@@ -25,6 +25,11 @@ locals {
 }
 
 data "aws_iam_policy_document" "key" {
+  # This document is a KMS *key policy*, not an identity policy: in a key policy
+  # Resource "*" means "this key only", so these IAM wildcard checks do not apply.
+  # checkov:skip=CKV_AWS_109:Key policy - Resource "*" is scoped to this key by AWS
+  # checkov:skip=CKV_AWS_111:Key policy - Resource "*" is scoped to this key by AWS
+  # checkov:skip=CKV_AWS_356:Key policy - Resource "*" is scoped to this key by AWS
   # Statement 1: delegate to IAM in this account. Without it a key can become
   # unmanageable (nobody can change its policy) - AWS calls this the
   # "default key policy" and strongly recommends keeping it.

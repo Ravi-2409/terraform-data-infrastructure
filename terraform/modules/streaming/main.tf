@@ -134,6 +134,7 @@ resource "aws_kinesis_firehose_delivery_stream" "transactions" {
 # ---------------------------- MSK Serverless (feature flag) ------------------
 
 resource "aws_security_group" "msk" {
+  # checkov:skip=CKV2_AWS_5:Attached to aws_msk_serverless_cluster.this, which the check does not recognise
   count = var.enable_msk_serverless ? 1 : 0
 
   name_prefix = "${var.name_prefix}-msk-"
